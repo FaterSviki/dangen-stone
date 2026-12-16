@@ -1,0 +1,114 @@
+name: Code & Optimization Review
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  static-and-optimization-checks:
+    name: Typecheck, Tests & Optimization Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        if: hashFiles('package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        if: hashFiles('package.json') != ''
+        run: npm ci || npm install
+
+      - name: Run TypeScript typecheck
+        if: hashFiles('package.json') != ''
+        run: npm run typecheck
+
+      - name: Run Vitest suite
+        if: hashFiles('package.json') != ''
+        run: npm test
+
+      - name: Build production bundle
+        if: hashFiles('package.json') != ''
+        run: npm run build
+
+      - name: Run optimization & code quality audit
+        shell: bash
+        run: |
+          echo "### Dungeon & Stone — Optimization & Quality Audit" >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f package.json ]; then
+            echo "- Note: \`package.json\` not found at repo root; skipped npm typecheck/test/build." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          TARGET_FILES=$(find . -maxdepth 4 \( -name "*.ts" -o -name "*.tsx" \) -not -path "./node_modules/*" -not -path "./dist/*" 2>/dev/null || true)
+          if [ -z "$TARGET_FILES" ]; then
+            echo "- No \`.ts\` or \`.tsx\` source files found at root to audit yet." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          ANY_COUNT=$(grep -rnE "(: any\b|\bas any\b)" $TARGET_FILES 2>/dev/null | wc -l || true)
+          LOCALHOST_COUNT=$(grep -rnE "(localhost|127\.0\.0\.1)" $TARGET_FILES 2>/dev/null | wc -l || true)
+          echo "- TypeScript \`any\` occurrences: **$ANY_COUNT**" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Hardcoded \`localhost\`/\`127.0\.0\.1\` occurrences: **$LOCALHOST_COUNT**" >> "$GITHUB_STEP_SUMMARY"
+
+  ai-code-review:
+    name: AI Code & Optimization Review
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run AI Review (if API key secret is configured)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.base_ref }}
+        shell: bash
+        run: |
+          if [ -z "$GEMINI_API_KEY" ] && [ -z "$OPENAI_API_KEY" ]; then
+            echo "### AI Code Review Skipped" >> "$GITHUB_STEP_SUMMARY"
+            echo "No \`GEMINI_API_KEY\` or \`OPENAI_API_KEY\` secret is configured in **Settings -> Secrets and variables -> Actions**. Static checks still ran." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          DIFF=$(git diff "origin/${BASE_REF}...HEAD" -- '*.ts' '*.tsx' '*.bat' | head -c 24000)
+          if [ -z "$DIFF" ]; then
+            echo "No TypeScript or script changes in this PR to review." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          INSTRUCTIONS=$(cat .github/copilot-instructions.md 2>/dev/null || echo "Review for TypeScript strictness, performance, networking stability, and edge cases.")
+
+          if [ -n "$GEMINI_API_KEY" ]; then
+            REVIEW_BODY=$(curl -sS -X POST \
+              "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -n --arg p "Review this PR diff using these instructions:\n$INSTRUCTIONS\n\nDiff:\n$DIFF" '{contents:[{parts:[{text:$p}]}]}')" \
+              | jq -r '.candidates[0].content.parts[0].text // empty')
+          elif [ -n "$OPENAI_API_KEY" ]; then
+            REVIEW_BODY=$(curl -sS -X POST "https://api.openai.com/v1/chat/completions" \
+              -H "Authorization: Bearer ${OPENAI_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -n --arg sys "$INSTRUCTIONS" --arg usr "$DIFF" '{model:"gpt-4o-mini",messages:[{role:"system",content:$sys},{role:"user",content:("Review this PR diff:\n" + $usr)}]}')" \
+              | jq -r '.choices[0].message.content // empty')
+          fi
+
+          if [ -n "$REVIEW_BODY" ]; then
+            gh pr comment "$PR_NUMBER" --body "## Automated Code & Optimization Review\n\n$REVIEW_BODY"
+          else
+            echo "AI review returned an empty response; check API key quota or model access." >> "$GITHUB_STEP_SUMMARY"
+          fi
